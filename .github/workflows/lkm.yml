@@ -1,0 +1,56 @@
+name: Build kernelsu_next.ko (YAAP 17 giulia)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+    steps:
+      - name: Install build deps
+        run: |
+          dnf install -y --skip-unavailable gcc bc flex bison openssl-devel \
+            elfutils-libelf-devel wget tar zstd bsdtar file rsync zip unzip cpio \
+            llvm jq git git-lfs openssl perl python3 make which patch
+          git lfs install
+
+      - name: Clone kernel + clang toolchain
+        run: |
+          git clone --depth=1 -b seventeen https://github.com/realahnet/kernel_oneplus_sm8650.git sm8650
+          git clone --depth=1 https://github.com/realahnet/clang-r563880c sm8650/toolchains/clang
+          git -C sm8650 rev-parse HEAD
+          git -C sm8650/toolchains/clang rev-parse HEAD
+
+      - name: Install KernelSU-Next into kernel tree
+        run: |
+          cd sm8650
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -
+          sed -i '/config KSU/,/help/{s/default y/default m/}' drivers/kernelsu/Kconfig
+
+      - name: Patch modpost (drop check_exports)
+        run: |
+          cd sm8650
+          curl -L https://github.com/ast-grep/ast-grep/releases/download/0.39.6/app-x86_64-unknown-linux-gnu.zip -o /tmp/astgrep.zip
+          unzip -j /tmp/astgrep.zip ast-grep -d /usr/local/bin
+          chmod +x /usr/local/bin/ast-grep
+          ast-grep -U -p '$$$ check_exports($$$) {$$$}' -r '' scripts/mod/modpost.c
+          ast-grep -U -p 'check_exports($$$);' -r '' scripts/mod/modpost.c
+
+      - name: Build kernelsu_next.ko
+        run: |
+          cd sm8650
+          LLVM_BIN="$(pwd)/toolchains/clang/bin/clang"
+          make ARCH=arm64 LLVM="$LLVM_BIN" O=out gki_defconfig vendor/pineapple_GKI.config vendor/oplus/pineapple_GKI.config
+          make ARCH=arm64 LLVM="$LLVM_BIN" O=out -j"$(nproc)" prepare modules_prepare
+          make ARCH=arm64 LLVM="$LLVM_BIN" O=out -j"$(nproc)" security/
+          make ARCH=arm64 LLVM="$LLVM_BIN" O=out -j"$(nproc)" M=drivers/kernelsu modules
+          ./toolchains/clang/bin/llvm-objcopy --strip-debug out/drivers/kernelsu/kernelsu.ko ./kernelsu_next.ko
+          ls -la kernelsu_next.ko
+          sha256sum kernelsu_next.ko
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernelsu_next-ko
+          path: sm8650/kernelsu_next.ko
